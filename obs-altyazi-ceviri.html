@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>OBS Altyazı Çeviri</title>
+<!--
+  OBS anlık altyazı çevirisi (EN -> TR)
+  - OBS'e Browser Source olarak ekle (1920x1080, tüm sahneyi kaplasın).
+  - Oyun kaynağının görüntüsünü obs-websocket ile alır, altyazı bandını OCR'lar,
+    Türkçeye çevirir ve İngilizce altyazının üstüne basar.
+  - Varsayılan ayarlar aşağıdaki CONFIG'te; kişisel ayarlar (OBS şifresi vb.) config.js'te.
+  - URL'ye ?debug=1 eklersen ya da config.js'te debug: true yaparsan tanı paneli görünür.
+-->
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; }
+  #box {
+    position: absolute; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    box-sizing: border-box; padding: 0.4em 1em; border-radius: 10px;
+    opacity: 0; transition: opacity 180ms ease;
+  }
+  #box.show { opacity: 1; }
+  #tr {
+    color: #fff; font-family: "Helvetica Neue", Arial, sans-serif; font-weight: 700;
+    text-align: center; line-height: 1.2;
+    text-shadow: 0 0 4px #000, 2px 2px 3px #000, -1px -1px 2px #000;
+  }
+  #prev {
+    display: none; color: #fff; opacity: .6; font-family: "Helvetica Neue", Arial, sans-serif;
+    font-weight: 600; text-align: center; line-height: 1.2; margin-bottom: .25em;
+    text-shadow: 0 0 4px #000, 1px 1px 2px #000;
+  }
+  #debug {
+    position: absolute; top: 10px; left: 10px; max-width: 46%;
+    background: rgba(0,0,0,.8); color: #0f0; font: 14px/1.35 Menlo, monospace;
+    padding: 8px; border-radius: 6px; display: none; white-space: pre-wrap; z-index: 9;
+  }
+  #debug canvas { display: block; max-width: 100%; margin-top: 6px; border: 1px solid #0f0; background: #fff; }
+</style>
+</head>
+<body>
+<div id="box"><div id="prev"></div><div id="tr"></div></div>
+<div id="debug"><div id="dbgText"></div></div>
+
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+<!-- Kişisel ayarlar (şifre vb.). Yoksa varsayılanlar kullanılır. -->
+<script src="config.js"></script>
+<script>
+/* ================== AYARLAR ================== */
+const CONFIG = {
+  obsUrl: "ws://127.0.0.1:4455",
+  obsPassword: "",                // config.js içinde ayarla (repo'ya girmez)
+  sourceName: "Oyun",             // oyunun geldiği OBS kaynağının adı (config.js ile değiştir)
+
+  // Altyazının oyunda göründüğü bant (oyun görüntüsüne göre yüzde, 0-1)
+  // (GTA VI: altyazı alt-ortada; mini harita karışmasın diye kenarlar dışarıda)
+  crop: { x: 0.15, y: 0.79, w: 0.70, h: 0.145 },
+  maxGlyphH: 0.40,                // harf yüksekliği bandın en fazla %40'ı
+  maxGlyphW: 0.06,                // harf genişliği bandın en fazla %6'sı
+
+  // Altyazı rengi: "white" | "yellow" | "auto"
+  textColor: "white",
+  threshold: 185,                 // beyaz yazı için parlaklık eşiği (yükseltirsen daha seçici)
+
+  intervalMs: 120,                // okuma döngüsü hedefi (ms); her tur en az bu kadar sürer
+  captureWidth: 1600,             // kaynaktan alınan görüntü genişliği
+  minConfidence: 55,              // OCR güven eşiği (0-100)
+  fastConfidence: 80,             // bu güvenin üstündeyse ilk okumada çevir
+  hideAfterMs: 700,               // altyazı kaybolunca kaç ms sonra gizlensin
+  showPrevious: true,             // hızlı konuşmada önceki satırı üstte küçük göster
+  prevKeepMs: 4000,
+
+  // Türkçe yazının kutusu: altyazı bandının üstünü kaplar
+  coverOriginal: true,            // true: İngilizce altyazıyı siyah kutuyla örter
+  boxBg: "rgba(0,0,0,0.96)",
+  fontPx: 46,                     // 1080p'de yazı boyu
+
+  debug: false,                   // true: sol üstte tanı paneli
+
+  sourceLang: "en",
+  targetLang: "tr",
+};
+// config.js (window.ALTYAZI_CONFIG) ile üzerine yazma
+if (window.ALTYAZI_CONFIG) {
+  const u = window.ALTYAZI_CONFIG;
+  Object.keys(u).forEach(k => {
+    if (k === "crop" && u.crop) Object.assign(CONFIG.crop, u.crop); else CONFIG[k] = u[k];
+  });
+}
+// URL ile üzerine yazma: ?debug=1&source=ps555&y=0.78&h=0.18&color=yellow ...
+const Q = new URLSearchParams(location.search);
+const DEBUG = Q.get("debug") === "1" || CONFIG.debug;
+if (Q.get("source")) CONFIG.sourceName = Q.get("source");
+if (Q.get("password") !== null) CONFIG.obsPassword = Q.get("password");
+["x","y","w","h"].forEach(k => { if (Q.get(k)) CONFIG.crop[k] = parseFloat(Q.get(k)); });
+if (Q.get("color")) CONFIG.textColor = Q.get("color");
+if (Q.get("threshold")) CONFIG.threshold = parseInt(Q.get("threshold"), 10);
+if (Q.get("font")) CONFIG.fontPx = parseInt(Q.get("font"), 10);
+if (Q.get("cover")) CONFIG.coverOriginal = Q.get("cover") !== "0";
+
+/* ================== SHA-256 (obs-websocket auth için; crypto.subtle'a güvenmeden) ================== */
+const sha256 = (() => {
+  const K = [], H0 = [];
+  let n = 2, found = 0;
+  const isPrime = p => { for (let i = 2; i * i <= p; i++) if (p % i === 0) return false; return true; };
+  while (found < 64) {
+    if (isPrime(n)) {
+      if (found < 8) H0[found] = (Math.pow(n, 1/2) * 4294967296) | 0;
+      K[found] = (Math.pow(n, 1/3) * 4294967296) | 0;
+      found++;
+    }
+    n++;
+  }
+  return (bytes) => {
+    const l = bytes.length, bitLen = l * 8;
+    const withPad = ((l + 9 + 63) >> 6) << 6;
+    const m = new Uint8Array(withPad);
+    m.set(bytes); m[l] = 0x80;
+    const dv = new DataView(m.buffer);
+    dv.setUint32(withPad - 4, bitLen >>> 0);
+    dv.setUint32(withPad - 8, Math.floor(bitLen / 4294967296));
+    const H = H0.slice(), W = new Int32Array(64);
+    const rotr = (x, r) => (x >>> r) | (x << (32 - r));
+    for (let off = 0; off < withPad; off += 64) {
+      for (let i = 0; i < 16; i++) W[i] = dv.getInt32(off + i * 4);
+      for (let i = 16; i < 64; i++) {
+        const a = W[i-15], b = W[i-2];
+        const s0 = rotr(a,7) ^ rotr(a,18) ^ (a >>> 3);
+        const s1 = rotr(b,17) ^ rotr(b,19) ^ (b >>> 10);
+        W[i] = (W[i-16] + s0 + W[i-7] + s1) | 0;
+      }
+      let [a,b,c,d,e,f,g,h] = H;
+      for (let i = 0; i < 64; i++) {
+        const S1 = rotr(e,6) ^ rotr(e,11) ^ rotr(e,25);
+        const ch = (e & f) ^ (~e & g);
+        const t1 = (h + S1 + ch + K[i] + W[i]) | 0;
+        const S0 = rotr(a,2) ^ rotr(a,13) ^ rotr(a,22);
+        const mj = (a & b) ^ (a & c) ^ (b & c);
+        const t2 = (S0 + mj) | 0;
+        h = g; g = f; f = e; e = (d + t1) | 0; d = c; c = b; b = a; a = (t1 + t2) | 0;
+      }
+      H[0]=(H[0]+a)|0; H[1]=(H[1]+b)|0; H[2]=(H[2]+c)|0; H[3]=(H[3]+d)|0;
+      H[4]=(H[4]+e)|0; H[5]=(H[5]+f)|0; H[6]=(H[6]+g)|0; H[7]=(H[7]+h)|0;
+    }
+    const out = new Uint8Array(32), odv = new DataView(out.buffer);
+    H.forEach((v, i) => odv.setInt32(i * 4, v));
+    return out;
+  };
+})();
+const b64 = u8 => { let s = ""; u8.forEach(c => s += String.fromCharCode(c)); return btoa(s); };
+const utf8 = s => new TextEncoder().encode(s);
+function obsAuth(password, salt, challenge) {
+  const secret = b64(sha256(utf8(password + salt)));
+  return b64(sha256(utf8(secret + challenge)));
+}
+
+/* ================== OBS WebSocket ================== */
+let ws = null, ready = false, reqId = 0;
+const pending = new Map();
+function connectObs() {
+  ready = false;
+  ws = new WebSocket(CONFIG.obsUrl, "obswebsocket.json");
+  ws.onmessage = ev => {
+    const msg = JSON.parse(ev.data);
+    if (msg.op === 0) { // Hello
+      const ident = { rpcVersion: 1, eventSubscriptions: 0 };
+      if (msg.d.authentication) ident.authentication =
+        obsAuth(CONFIG.obsPassword, msg.d.authentication.salt, msg.d.authentication.challenge);
+      ws.send(JSON.stringify({ op: 1, d: ident }));
+    } else if (msg.op === 2) { // Identified
+      ready = true; status("OBS'e bağlandı");
+    } else if (msg.op === 7) { // RequestResponse
+      const p = pending.get(msg.d.requestId);
+      if (p) { pending.delete(msg.d.requestId);
+        msg.d.requestStatus.result ? p.resolve(msg.d.responseData) : p.reject(new Error(msg.d.requestStatus.comment || "OBS hata")); }
+    }
+  };
+  ws.onclose = () => { ready = false; status("OBS bağlantısı koptu, yeniden deneniyor…");
+    pending.forEach(p => p.reject(new Error("closed"))); pending.clear();
+    setTimeout(connectObs, 2000); };
+  ws.onerror = () => {};
+}
+function obsRequest(type, data) {
+  return new Promise((resolve, reject) => {
+    if (!ready) return reject(new Error("not ready"));
+    const id = "r" + (++reqId);
+    pending.set(id, { resolve, reject });
+    ws.send(JSON.stringify({ op: 6, d: { requestType: type, requestId: id, requestData: data } }));
+    setTimeout(() => { if (pending.has(id)) { pending.delete(id); reject(new Error("timeout")); } }, 4000);
+  });
+}
+
+/* ================== Görüntü işleme ================== */
+const work = document.createElement("canvas");
+const wctx = work.getContext("2d", { willReadFrequently: true });
+function loadImage(src) {
+  return new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = rej; im.src = src; });
+}
+const ocrCanvas = document.createElement("canvas");
+const octx = ocrCanvas.getContext("2d");
+let keepFlags = new Uint8Array(1024);
+function preprocess(img) {
+  const c = CONFIG.crop;
+  const sx = Math.round(img.width * c.x), sy = Math.round(img.height * c.y);
+  const sw = Math.round(img.width * c.w), sh = Math.round(img.height * c.h);
+  const scale = sh < 200 ? 2 : 1; // küçük yazıyı büyüt, OCR daha iyi okur
+  work.width = sw * scale; work.height = sh * scale;
+  wctx.imageSmoothingEnabled = true;
+  wctx.drawImage(img, sx, sy, sw, sh, 0, 0, work.width, work.height);
+  const id = wctx.getImageData(0, 0, work.width, work.height), d = id.data;
+  const W = work.width, H = work.height, N = W * H;
+  const bin = new Uint8Array(N);
+  for (let p = 0, i = 0; p < N; p++, i += 4) {
+    const r = d[i], g = d[i+1], b = d[i+2];
+    let on;
+    if (CONFIG.textColor === "yellow") {
+      on = r > CONFIG.threshold && g > CONFIG.threshold - 25 && b < 150;
+    } else if (CONFIG.textColor === "auto") {
+      on = (0.299*r + 0.587*g + 0.114*b) > CONFIG.threshold;
+    } else { // white
+      const mn = Math.min(r,g,b), mx = Math.max(r,g,b);
+      on = mn > CONFIG.threshold && (mx - mn) < 60;
+    }
+    bin[p] = on ? 1 : 0;
+  }
+  // Bağlı bileşen filtresi: harf boyutundan büyük parlak lekeleri (gökyüzü, tekne,
+  // harita vb.) ve kenara değen/çok küçük parçaları at; sadece harf boyutlu parçalar kalsın.
+  const maxH = H * CONFIG.maxGlyphH, maxW = W * CONFIG.maxGlyphW;
+  const lab = new Int32Array(N), stack = new Int32Array(N);
+  let ink = 0, comp = 0, bx0 = W, by0 = H, bx1 = -1, by1 = -1;
+  for (let s = 0; s < N; s++) {
+    if (!bin[s] || lab[s]) continue;
+    comp++;
+    if (comp >= keepFlags.length) { const k = new Uint8Array(keepFlags.length * 2); k.set(keepFlags); keepFlags = k; }
+    let sp = 0, x0 = W, y0 = H, x1 = 0, y1 = 0, area = 0;
+    stack[sp++] = s; lab[s] = comp;
+    while (sp) {
+      const p = stack[--sp], x = p % W, y = (p / W) | 0; area++;
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      if (x > 0     && bin[p-1] && !lab[p-1]) { lab[p-1] = comp; stack[sp++] = p-1; }
+      if (x < W - 1 && bin[p+1] && !lab[p+1]) { lab[p+1] = comp; stack[sp++] = p+1; }
+      if (y > 0     && bin[p-W] && !lab[p-W]) { lab[p-W] = comp; stack[sp++] = p-W; }
+      if (y < H - 1 && bin[p+W] && !lab[p+W]) { lab[p+W] = comp; stack[sp++] = p+W; }
+    }
+    const bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+    const keep = bh <= maxH && bw <= maxW && area >= 4 * scale * scale &&
+                 x0 > 0 && y0 > 0 && x1 < W - 1 && y1 < H - 1;
+    keepFlags[comp] = keep ? 1 : 0;
+    if (keep) {
+      ink += area;
+      if (x0 < bx0) bx0 = x0; if (y0 < by0) by0 = y0; if (x1 > bx1) bx1 = x1; if (y1 > by1) by1 = y1;
+    }
+  }
+  for (let p = 0, i = 0; p < N; p++, i += 4) {
+    const v = (bin[p] && keepFlags[lab[p]]) ? 0 : 255;
+    d[i] = d[i+1] = d[i+2] = v; d[i+3] = 255;
+  }
+  wctx.putImageData(id, 0, 0);
+  // OCR'a sadece yazının olduğu kutuyu (biraz pay bırakarak) ver: çok daha hızlı
+  if (bx1 >= 0) {
+    const pad = 12 * scale;
+    const ox = Math.max(0, bx0 - pad), oy = Math.max(0, by0 - pad);
+    const ow = Math.min(W, bx1 + pad) - ox, oh = Math.min(H, by1 + pad) - oy;
+    ocrCanvas.width = ow; ocrCanvas.height = oh;
+    octx.drawImage(work, ox, oy, ow, oh, 0, 0, ow, oh);
+  }
+  return ink / N; // yazı piksel oranı
+}
+
+/* ================== Metin yardımcıları ================== */
+function cleanText(t) {
+  return t.replace(/[|_~`^<>{}\[\]\\]/g, " ")
+          .replace(/\s*\n\s*/g, " ")
+          .replace(/\s{2,}/g, " ")
+          .trim();
+}
+function looksLikeText(t) {
+  if (t.length < 3) return false;
+  const letters = (t.match(/[A-Za-z]/g) || []).length;
+  const words = t.split(" ").filter(w => /[A-Za-z]{2,}/.test(w)).length;
+  return letters / t.length > 0.6 && words >= 1;
+}
+function similarity(a, b) {
+  if (a === b) return 1;
+  if (!a || !b) return 0;
+  const m = a.length, n = b.length; let prev = new Array(n + 1), cur = new Array(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
+  for (let i = 1; i <= m; i++) {
+    cur[0] = i;
+    for (let j = 1; j <= n; j++)
+      cur[j] = Math.min(prev[j] + 1, cur[j-1] + 1, prev[j-1] + (a[i-1] === b[j-1] ? 0 : 1));
+    [prev, cur] = [cur, prev];
+  }
+  return 1 - prev[n] / Math.max(m, n);
+}
+
+/* ================== Çeviri ================== */
+const cache = new Map();
+function fetchTimeout(url, ms) {
+  const ac = new AbortController(); const t = setTimeout(() => ac.abort(), ms);
+  return fetch(url, { signal: ac.signal }).finally(() => clearTimeout(t));
+}
+async function translate(text) {
+  const key = text.toLowerCase();
+  if (cache.has(key)) return cache.get(key);
+  let out = null;
+  try {
+    const u = "https://translate.googleapis.com/translate_a/single?client=gtx&dt=t&sl=" +
+      CONFIG.sourceLang + "&tl=" + CONFIG.targetLang + "&q=" + encodeURIComponent(text);
+    const r = await fetchTimeout(u, 2500); const j = await r.json();
+    out = j[0].map(x => x[0]).join("");
+  } catch (e) {
+    try { // yedek servis
+      const u = "https://api.mymemory.translated.net/get?langpair=" + CONFIG.sourceLang + "|" +
+        CONFIG.targetLang + "&q=" + encodeURIComponent(text);
+      const r = await fetchTimeout(u, 3000); const j = await r.json();
+      out = j.responseData && j.responseData.translatedText;
+    } catch (e2) { status("Çeviri hatası: " + e2.message); }
+  }
+  if (out) { cache.set(key, out); if (cache.size > 500) cache.delete(cache.keys().next().value); }
+  return out;
+}
+
+/* ================== Ekran ================== */
+const box = document.getElementById("box"), trEl = document.getElementById("tr"),
+      prevEl = document.getElementById("prev");
+function layout() {
+  const W = window.innerWidth, H = window.innerHeight, c = CONFIG.crop;
+  const s = H / 1080;
+  trEl.style.fontSize = Math.round(CONFIG.fontPx * s) + "px";
+  prevEl.style.fontSize = Math.round(CONFIG.fontPx * 0.72 * s) + "px";
+  box.style.left = (c.x * W) + "px"; box.style.width = (c.w * W) + "px";
+  // alttan sabitle: önceki satır eklenince kutu yukarı doğru büyür
+  box.style.bottom = ((1 - c.y - c.h) * H) + "px"; box.style.minHeight = (c.h * H) + "px";
+  box.style.background = CONFIG.coverOriginal ? CONFIG.boxBg : "transparent";
+}
+window.addEventListener("resize", layout);
+let shown = "", shownAt = 0;
+function show(text) {
+  if (text === shown) return;
+  const now = performance.now();
+  if (!text) {
+    shown = ""; box.classList.remove("show");
+    setTimeout(() => { if (!shown) { prevEl.textContent = ""; prevEl.style.display = "none"; } }, 250);
+    return;
+  }
+  // hızlı diyaloglarda bir önceki satırı küçük olarak üstte tut, okunmadan kaybolmasın
+  if (CONFIG.showPrevious && shown && now - shownAt < CONFIG.prevKeepMs) {
+    prevEl.textContent = shown; prevEl.style.display = "block";
+  } else { prevEl.textContent = ""; prevEl.style.display = "none"; }
+  shown = text; shownAt = now;
+  trEl.textContent = text; box.classList.add("show");
+}
+
+/* ================== Debug ================== */
+const dbg = document.getElementById("debug"), dbgText = document.getElementById("dbgText");
+let lastStatus = "başlatılıyor…", lastTrMs = "-";
+function status(s) { lastStatus = s; if (DEBUG) console.log("[altyazi]", s); }
+if (DEBUG) { dbg.style.display = "block"; work.style.width = "100%"; dbg.appendChild(work); }
+function debugInfo(o) {
+  if (!DEBUG) return;
+  dbgText.textContent = "Durum: " + lastStatus + "\nKaynak: " + CONFIG.sourceName +
+    "  bant: " + JSON.stringify(CONFIG.crop) + "\nOCR (" + (o.conf ?? "-") + "%): " + (o.raw ?? "") +
+    "\nGösterilen: " + shown +
+    "\nSüre: görüntü " + (o.shot ?? "-") + " / işleme " + (o.prep ?? "-") + " / OCR " + (o.ocr ?? "-") +
+    " / toplam " + (o.ms ?? "-") + " ms | çeviri " + lastTrMs + " ms";
+}
+
+/* ================== Ana döngü ================== */
+// Çeviri döngüyü BEKLETMEZ: okuma kesintisiz sürer, çeviriler paralel gelir,
+// sırası geçmiş (eski) bir çeviri yenisinin üstüne yazılmaz.
+let worker = null, lastStable = "", candidate = "", lastTextAt = 0, lineId = 0, shownId = 0;
+function submitLine(text) {
+  const id = ++lineId, t = performance.now();
+  translate(text).then(tr => {
+    lastTrMs = Math.round(performance.now() - t);
+    if (tr && id > shownId) { shownId = id; show(tr); }
+  });
+}
+async function tick() {
+  const t0 = performance.now();
+  let info = {};
+  try {
+    if (!ready) return;
+    const shot = await obsRequest("GetSourceScreenshot", {
+      sourceName: CONFIG.sourceName, imageFormat: "jpg",
+      imageWidth: CONFIG.captureWidth, imageCompressionQuality: 90,
+    });
+    const img = await loadImage(shot.imageData);
+    const t1 = performance.now(); info.shot = Math.round(t1 - t0);
+    const inkRatio = preprocess(img);
+    const t2 = performance.now(); info.prep = Math.round(t2 - t1);
+    let text = "", conf = 0;
+    if (inkRatio > 0.002 && inkRatio < 0.35) {
+      const { data } = await worker.recognize(ocrCanvas);
+      info.ocr = Math.round(performance.now() - t2);
+      conf = Math.round(data.confidence);
+      text = cleanText(data.text);
+      info.raw = text; info.conf = conf;
+      if (conf < CONFIG.minConfidence || !looksLikeText(text)) text = "";
+    }
+    const now = performance.now();
+    if (!text) {
+      candidate = "";
+      if (now - lastTextAt > CONFIG.hideAfterMs) { lastStable = ""; if (shown) show(""); }
+    } else {
+      lastTextAt = now;
+      // yüksek güvenle okunduysa hemen; değilse art arda iki benzer okuma bekle
+      const sure = conf >= CONFIG.fastConfidence || similarity(text, candidate) > 0.85;
+      const simPrev = similarity(text, lastStable);
+      const isNew = simPrev < 0.85;
+      // aynı satır ama daha eksiksiz okundu (ör. yazı belirirken) → düzelt
+      const isBetter = !isNew && text !== lastStable && text.length > lastStable.length + 2;
+      if (sure && (isNew || isBetter)) { lastStable = text; submitLine(text); }
+      candidate = text;
+    }
+    status("çalışıyor");
+  } catch (e) {
+    status("Hata: " + e.message);
+  } finally {
+    info.ms = Math.round(performance.now() - t0);
+    debugInfo(info);
+    setTimeout(tick, Math.max(0, CONFIG.intervalMs - info.ms));
+  }
+}
+
+(async function start() {
+  layout();
+  status("OCR yükleniyor…"); debugInfo({});
+  worker = await Tesseract.createWorker("eng");
+  await worker.setParameters({ tessedit_pageseg_mode: "6", preserve_interword_spaces: "1" });
+  connectObs();
+  tick();
+})();
+</script>
+</body>
+</html>
